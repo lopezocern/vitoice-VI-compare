@@ -1,4 +1,4 @@
-# 构建 Windows 安装包（NSIS）
+﻿# 构建 Windows 安装包（NSIS）
 #
 # 产物：<CARGO_TARGET_DIR>\release\bundle\nsis\VitoiceCompare_<版本>_x64-setup.exe
 # 首次运行需要 NSIS（Tauri 会自动下载到 %LOCALAPPDATA%\tauri\NSIS）
@@ -21,7 +21,13 @@ if (-not $env:CARGO_PROFILE_RELEASE_LTO) {
 Set-Location $PSScriptRoot
 Write-Host "构建目录: $target" -ForegroundColor DarkGray
 
+# tauri/cargo 会把进度写到 stderr；Windows PowerShell 在 Stop 模式下会把它当成终止错误
+$prevEap = $ErrorActionPreference
+$ErrorActionPreference = 'Continue'
 tauri build --bundles nsis
+$code = $LASTEXITCODE
+$ErrorActionPreference = $prevEap
+if ($code -ne 0) { throw "tauri build 失败（退出码 $code）" }
 
 $setup = Get-ChildItem (Join-Path $target 'release\bundle\nsis') -Filter '*-setup.exe' |
     Sort-Object LastWriteTime -Descending |
