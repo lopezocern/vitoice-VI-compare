@@ -287,7 +287,7 @@
 
   /* 内嵌同步对比网格 */
   .sync-grid{display:grid;gap:8px;padding:10px 18px;flex:0 0 auto;grid-auto-rows:1fr;
-    height:clamp(210px,40vh,400px);border-bottom:1px solid var(--line)}
+    height:clamp(220px, max(42vh, 26vw), 640px);border-bottom:1px solid var(--line)}
   .sync-grid .pane{min-height:0;cursor:pointer}
   .sync-grid .pane:hover{border-color:#3d4657}
   .sync-grid .pane.keep{border-color:rgba(52,211,153,.26)}
@@ -2352,8 +2352,30 @@ async function doPaint(){
 
   const savedList = Number(localStorage.getItem("ui.listW"));
   if (savedList) setListW(clamp(savedList, 240, listMax()));
-  const savedGrid = Number(localStorage.getItem("ui.gridH"));
-  if (savedGrid) setGridH(clamp(savedGrid, 140, gridMax()));
+
+  // 对比区高度按「占详情面板宽/高的比例」保存，窗口放大时同比放大
+  const GRID_RH = "ui.gridRatioH";
+  const GRID_RW = "ui.gridRatioW";
+  let gridRatioH = Number(localStorage.getItem(GRID_RH)) || 0;
+  let gridRatioW = Number(localStorage.getItem(GRID_RW)) || 0;
+  const applyGridRatio = ()=>{
+    if (!gridRatioH && !gridRatioW) return;
+    const h = Math.max(gridRatioH * detail.clientHeight, gridRatioW * detail.clientWidth);
+    setGridH(clamp(h, 140, gridMax()));
+  };
+  if (!gridRatioH && !gridRatioW) {
+    // 兼容旧版本保存的固定像素高度
+    const legacy = Number(localStorage.getItem("ui.gridH"));
+    if (legacy) {
+      gridRatioH = legacy / Math.max(1, detail.clientHeight);
+      gridRatioW = legacy / Math.max(1, detail.clientWidth);
+      localStorage.setItem(GRID_RH, String(gridRatioH));
+      localStorage.setItem(GRID_RW, String(gridRatioW));
+      localStorage.removeItem("ui.gridH");
+      localStorage.removeItem("ui.gridRatio");
+    }
+  }
+  applyGridRatio();
 
   function drag(sp, kind, e){
     e.preventDefault();
@@ -2366,16 +2388,29 @@ async function doPaint(){
     document.body.classList.add(vertical ? "resizing-v" : "resizing-h");
     const move = (ev)=>{
       const d = (vertical ? ev.clientX : ev.clientY) - start;
-      if (vertical) setListW(clamp(startSize + d, 240, listMax()));
-      else setGridH(clamp(startSize + d, 140, gridMax()));
+      if (vertical) {
+        setListW(clamp(startSize + d, 240, listMax()));
+        applyGridRatio();
+      } else {
+        setGridH(clamp(startSize + d, 140, gridMax()));
+      }
     };
     const up = ()=>{
       window.removeEventListener("pointermove", move);
       window.removeEventListener("pointerup", up);
       sp.classList.remove("on");
       document.body.classList.remove("resizing-v", "resizing-h");
-      localStorage.setItem(vertical ? "ui.listW" : "ui.gridH",
-        Math.round(vertical ? list.getBoundingClientRect().width : grid.getBoundingClientRect().height));
+      if (vertical) {
+        localStorage.setItem("ui.listW", Math.round(list.getBoundingClientRect().width));
+      } else {
+        const h = grid.getBoundingClientRect().height;
+        gridRatioH = h / Math.max(1, detail.clientHeight);
+        gridRatioW = h / Math.max(1, detail.clientWidth);
+        localStorage.setItem(GRID_RH, String(gridRatioH));
+        localStorage.setItem(GRID_RW, String(gridRatioW));
+        localStorage.removeItem("ui.gridH");
+        localStorage.removeItem("ui.gridRatio");
+      }
     };
     window.addEventListener("pointermove", move);
     window.addEventListener("pointerup", up);
@@ -2386,7 +2421,7 @@ async function doPaint(){
 
   window.addEventListener("resize", ()=>{
     if (list.style.flex) setListW(clamp(list.getBoundingClientRect().width, 240, listMax()));
-    if (grid.style.height) setGridH(clamp(grid.getBoundingClientRect().height, 140, gridMax()));
+    applyGridRatio();
   });
 })();
 
