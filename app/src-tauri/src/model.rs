@@ -1,4 +1,4 @@
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 #[derive(Serialize, Clone, Debug)]
 pub struct GroupSummary {
@@ -8,6 +8,12 @@ pub struct GroupSummary {
     pub total_bytes: u64,
     pub covers: Vec<String>,
     pub names: Vec<String>,
+    /// 组内每个文件都已明确保留
+    pub kept: bool,
+    /// 还没有决策的新文件数量
+    pub fresh: usize,
+    /// 已明确标记删除、但还没执行的文件数量
+    pub delete_count: usize,
 }
 
 #[derive(Serialize, Clone, Debug)]
@@ -26,6 +32,8 @@ pub struct FileEntry {
     pub duration: f32,
     pub size: u64,
     pub keep: bool,
+    /// 新出现、还没有明确决策的文件
+    pub pending: bool,
     pub frames: Vec<FrameRef>,
 }
 
@@ -60,7 +68,7 @@ pub struct ScanSummary {
     pub elapsed_ms: u64,
 }
 
-#[derive(Serialize, Clone, Debug)]
+#[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct Item {
     pub path: String,
     pub name: String,

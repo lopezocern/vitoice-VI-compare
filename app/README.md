@@ -207,6 +207,20 @@ tol × 阈值 的召回/精确矩阵，用于标定参数。历史标定结果�
 面板底部实时显示缓存占用（文件数 + 体积）与隔离区占用，带「清理」与「打开目录」按钮。
 配置持久化在 `%LOCALAPPDATA%\VitoiceCompare\config.json`，可用上述环境变量覆盖。
 
+## 结果快照与决策持久化
+
+- 扫描完成后把 `ToolSnapshot`（records + groups/items）写入 `%LOCALAPPDATA%\VitoiceCompare\snapshots\<tool>-<scopeHash>.json`；启动或切换工具时按「工具 + 扫描范围」恢复，每个工具保留最近 3 份。
+- 决策写入 `decisions.json`，key 为规范化路径，value 为 `{size, mtime, keep}`；只有文件大小和修改时间都一致时才生效。
+- `get_groups` / `group_detail` 会套用决策：
+  - 明确保留 → 保留；
+  - 明确删除 → 将删除（`pending=false`）；
+  - 无决策 → 待确认（`pending=true`，不计入「标记删除」）；
+  - 全新组首次打开仍沿用「最佳预选」，其余文件待确认。
+- 组内所有文件都有明确保留决策时，组摘要 `kept=true`，列表按「隐藏已保留」隐藏；后续新增副本没有决策，组会带「待确认」重新出现。
+- 标记删除 / 快速清理会清掉相关决策；从隔离区恢复后按新文件（待确认）处理。
+- 改名或移动视为新文件（按路径 + 大小 + 修改时间匹配，不做内容哈希追踪）。
+- 版本号 `SNAPSHOT_VER` / `DECISION_VER` 变化时旧数据自动失效。
+
 ## 执行型工具（优化 / 清理）
 
 点击左侧「视频优化器」或「EXIF 移除器」进入作业页：

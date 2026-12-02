@@ -3,7 +3,7 @@ use crate::walk;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-#[derive(Clone)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub struct VideoRecord {
     pub path: PathBuf,
     pub meta: Probe,

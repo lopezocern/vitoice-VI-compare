@@ -1,12 +1,14 @@
 mod audio;
 mod cache;
 mod config;
+mod decisions;
 mod images;
 mod jobs;
 mod logging;
 pub mod media;
 mod model;
 pub mod scanner;
+mod snapshot;
 mod tools;
 mod walk;
 
@@ -777,6 +779,16 @@ fn spawn_scan(app2: AppHandle, roots: Vec<PathBuf>, excludes: Vec<String>, recur
         if let Ok(mut t) = st2.tool.lock() {
             *t = "similar-videos".to_string();
         }
+        if !cancel.load(Ordering::Relaxed) {
+            snapshot::save(
+                "similar-videos",
+                &sig_now(&st2),
+                sim,
+                records.clone(),
+                groups.clone(),
+                Vec::new(),
+            );
+        }
         app2.state::<AppState>().scanning.store(false, Ordering::SeqCst);
 
         let _ = app2.emit(
@@ -822,6 +834,9 @@ fn spawn_tool_scan(app: AppHandle, roots: Vec<PathBuf>, excludes: Vec<String>, r
         }
         if let Ok(mut t) = st.tool.lock() {
             *t = tool.clone();
+        }
+        if !cancel.load(Ordering::Relaxed) {
+            snapshot::save(&tool, &sig_now(&st), 0, Vec::new(), Vec::new(), items.clone());
         }
         st.scanning.store(false, Ordering::SeqCst);
 
@@ -949,6 +964,16 @@ fn spawn_image_scan(
         }
         if let Ok(mut t) = st.tool.lock() {
             *t = "similar-images".to_string();
+        }
+        if !cancel.load(Ordering::Relaxed) {
+            snapshot::save(
+                "similar-images",
+                &sig_now(&st),
+                sim,
+                records.clone(),
+                groups.clone(),
+                Vec::new(),
+            );
         }
         st.scanning.store(false, Ordering::SeqCst);
 
@@ -1111,6 +1136,62 @@ fn has_result(state: State<'_, AppState>, tool: String) -> bool {
 }
 
 #[tauri::command]
+fn set_decision(path: String, keep: bool) {
+    decisions::set(Path::new(&path), keep);
+}
+
+#[tauri::command]
+fn set_decisions(paths: Vec<String>, keep: bool) {
+    decisions::set_many(&paths, keep);
+}
+
+/// 恢复同一工具、同一扫描范围的上次结果；找不到时返回 restored=false
+#[tauri::command]
+fn restore_snapshot(
+    state: State<'_, AppState>,
+    tool: String,
+    includes: Vec<String>,
+    excludes: Vec<String>,
+    recursive: bool,
+) -> serde_json::Value {
+    let sig = format!("{includes:?}|{excludes:?}|{recursive}");
+    let Some(snap) = snapshot::load(&tool, &sig) else {
+        return serde_json::json!({ "restored": false });
+    };
+    let file_count = snap.records.len();
+    let group_count = snap.groups.len();
+    let saved_ms = snap.saved_ms;
+    let sim = snap.sim;
+    if let Ok(mut m) = state.results.lock() {
+        m.insert(
+            tool.clone(),
+            ToolSnapshot {
+                records: snap.records,
+                groups: snap.groups,
+                items: snap.items,
+                sig: sig.clone(),
+            },
+        );
+    }
+    if let Ok(mut t) = state.tool.lock() {
+        *t = tool;
+    }
+    if let Ok(mut s) = state.scope_sig.lock() {
+        *s = sig;
+    }
+    crate::logging::log(&format!(
+        "[snapshot] restored files={file_count} groups={group_count}"
+    ));
+    serde_json::json!({
+        "restored": true,
+        "saved_ms": saved_ms,
+        "files": file_count,
+        "groups": group_count,
+        "sim": sim,
+    })
+}
+
+#[tauri::command]
 fn get_items(state: State<'_, AppState>, tool: Option<String>) -> Vec<Item> {
     snapshot_of(&state, tool).items
 }
@@ -1128,6 +1209,20 @@ fn scan_cancel(state: State<'_, AppState>) {
 #[tauri::command]
 fn is_scanning(state: State<'_, AppState>) -> bool {
     state.scanning.load(Ordering::SeqCst)
+}
+
+/// 返回 (是否全部明确保留, 未确认数量, 待执行删除数量)
+fn group_decision_state(records: &[VideoRecord], alive: &[usize]) -> (bool, usize, usize) {
+    let mut fresh = 0usize;
+    let mut deletes = 0usize;
+    for &m in alive {
+        match decisions::get(&records[m].path, records[m].meta.size) {
+            None => fresh += 1,
+            Some(true) => {}
+            Some(false) => deletes += 1,
+        }
+    }
+    (fresh == 0 && deletes == 0, fresh, deletes)
 }
 
 #[tauri::command]
@@ -1181,6 +1276,7 @@ fn get_groups(state: State<'_, AppState>, tool: Option<String>) -> Result<Vec<Gr
                     .to_string()
             })
             .collect();
+        let (kept, fresh, delete_count) = group_decision_state(records, &alive);
         out.push(GroupSummary {
             id: idx as u64,
             sim: *sim,
@@ -1188,6 +1284,9 @@ fn get_groups(state: State<'_, AppState>, tool: Option<String>) -> Result<Vec<Gr
             total_bytes,
             covers,
             names,
+            kept,
+            fresh,
+            delete_count,
         });
     }
     Ok(out)
@@ -1231,6 +1330,9 @@ fn group_detail(state: State<'_, AppState>, id: u64, tool: Option<String>) -> Re
     }
 
     let mut files = Vec::with_capacity(members.len());
+    let any_decided = members
+        .iter()
+        .any(|&m| decisions::get(&records[m].path, records[m].meta.size).is_some());
     for (i, &m) in members.iter().enumerate() {
         let r = &records[m];
         let frames = r
@@ -1242,6 +1344,12 @@ fn group_detail(state: State<'_, AppState>, id: u64, tool: Option<String>) -> Re
                 at: r.times.get(k).copied().unwrap_or(0.0),
             })
             .collect();
+        // 没有决策的文件：整组全新时沿用“最佳预选”，否则一律待确认
+        let (keep, pending) = match decisions::get(&r.path, r.meta.size) {
+            Some(k) => (k, false),
+            None if any_decided => (true, true),
+            None => (i == best, i != best),
+        };
         files.push(FileEntry {
             path: r.path.to_string_lossy().to_string(),
             name: r
@@ -1255,7 +1363,8 @@ fn group_detail(state: State<'_, AppState>, id: u64, tool: Option<String>) -> Re
             bitrate: r.meta.bitrate,
             duration: r.meta.duration,
             size: r.meta.size,
-            keep: i == best,
+            keep,
+            pending,
             frames,
         });
     }
@@ -1286,6 +1395,7 @@ fn group_detail(state: State<'_, AppState>, id: u64, tool: Option<String>) -> Re
     }
 
     let total_bytes = members.iter().map(|&m| records[m].meta.size).sum();
+    let (kept, fresh, delete_count) = group_decision_state(records, &members);
     let group = GroupSummary {
         id,
         sim: *sim,
@@ -1296,6 +1406,9 @@ fn group_detail(state: State<'_, AppState>, id: u64, tool: Option<String>) -> Re
             .first()
             .map(|f| f.frames.iter().take(3).map(|x| x.url.clone()).collect())
             .unwrap_or_default(),
+        kept,
+        fresh,
+        delete_count,
     };
 
     Ok(GroupDetail { group, files, evidence })
@@ -1326,6 +1439,7 @@ fn delete_files_now(paths: Vec<String>) -> Result<serde_json::Value, String> {
     crate::logging::log(&format!(
         "[quick-clean] deleted={deleted} bytes={bytes} failed={failed}"
     ));
+    decisions::clear(&paths);
     Ok(serde_json::json!({
         "deleted": deleted,
         "bytes": bytes,
@@ -1339,6 +1453,7 @@ fn trash_files(
     paths: Vec<String>,
 ) -> Result<serde_json::Value, String> {
     let (batch, moved, bytes) = trash_core(&paths, &state.trashed);
+    decisions::clear(&paths);
     crate::logging::log(&format!("[trash] batch={batch} moved={moved} bytes={bytes}"));
     Ok(serde_json::json!({
         "batch": batch,
@@ -1353,7 +1468,13 @@ fn undo_batch(state: State<'_, AppState>, batch: String) -> Result<serde_json::V
     if !dir.join("manifest.json").exists() {
         return Err(format!("批次 {batch} 不存在"));
     }
+    let restored_paths: Vec<String> = std::fs::read_to_string(dir.join("manifest.json"))
+        .ok()
+        .and_then(|t| serde_json::from_str::<TrashManifest>(&t).ok())
+        .map(|m| m.entries.into_iter().map(|e| e.src).collect())
+        .unwrap_or_default();
     let restored = undo_core(&batch, &state.trashed);
+    decisions::clear(&restored_paths);
     Ok(serde_json::json!({ "restored": restored }))
 }
 
@@ -1561,6 +1682,9 @@ pub fn run() {
             is_scanning,
             get_groups,
             has_result,
+            restore_snapshot,
+            set_decision,
+            set_decisions,
             group_detail,
             get_items,
             get_tool,
@@ -1588,4 +1712,55 @@ pub fn run() {
         ])
         .run(tauri::generate_context!())
         .expect("error while running VideoCC");
+}
+
+#[cfg(test)]
+mod persistence_tests {
+    use super::*;
+
+    #[test]
+    fn snapshot_and_decisions_roundtrip() {
+        let root = std::env::temp_dir().join(format!("vitoice-persist-{}", now_ms()));
+        std::fs::create_dir_all(&root).unwrap();
+        std::env::set_var("LOCALAPPDATA", &root);
+
+        let rec = crate::scanner::VideoRecord {
+            path: PathBuf::from("C:\\test\\a.mp4"),
+            meta: media::Probe {
+                width: 1920,
+                height: 1080,
+                duration: 12.0,
+                bitrate: 4_000_000,
+                size: 12345,
+            },
+            hashes: vec![1, 2, 3, 4],
+            frames: vec![],
+            times: vec![0.0, 4.0, 8.0],
+        };
+        snapshot::save(
+            "similar-videos",
+            "sig-a",
+            85,
+            vec![rec],
+            vec![(vec![0], 100)],
+            vec![],
+        );
+        let s = snapshot::load("similar-videos", "sig-a").expect("snapshot should load");
+        assert_eq!(s.ver, 1);
+        assert_eq!(s.sim, 85);
+        assert_eq!(s.records.len(), 1);
+        assert_eq!(s.groups.len(), 1);
+        assert!(snapshot::load("similar-videos", "sig-b").is_none());
+
+        let file = root.join("v.mp4");
+        std::fs::write(&file, b"abc").unwrap();
+        decisions::set(&file, false);
+        assert_eq!(decisions::get(&file, 3), Some(false));
+        decisions::set_many(&[file.to_string_lossy().to_string()], true);
+        assert_eq!(decisions::get(&file, 3), Some(true));
+        decisions::clear(&[file.to_string_lossy().to_string()]);
+        assert_eq!(decisions::get(&file, 3), None);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

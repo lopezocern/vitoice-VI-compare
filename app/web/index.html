@@ -143,6 +143,8 @@
   .chip.on{background:var(--panel2);border-color:var(--line);color:var(--text)}
   .chip:hover{color:var(--text)}
   .list-body{overflow:auto;flex:1;padding:6px}
+  .snap-bar{padding:4px 12px;font-size:10.5px;color:#8ef0c4;background:rgba(52,211,153,.07);
+    border-bottom:1px solid var(--line);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
   .g-item{display:flex;align-items:center;gap:10px;padding:8px;border-radius:var(--r8);
     cursor:pointer;border:1px solid transparent;transition:.12s;margin-bottom:2px}
   .g-item:hover{background:#171b23}
@@ -284,6 +286,9 @@
   .badge{font-size:10px;padding:1px 7px;border-radius:99px;white-space:nowrap}
   .badge.keep{color:#8ef0c4;background:rgba(52,211,153,.13)}
   .badge.del{color:#ff9d97;background:rgba(255,95,87,.13)}
+  .badge.pending{color:#ffd984;background:rgba(251,191,36,.13)}
+  .g-new{font-size:10px;color:#ffd984;background:rgba(251,191,36,.14);padding:1px 6px;
+    border-radius:99px;margin-left:6px;white-space:nowrap}
 
   /* 内嵌同步对比网格 */
   .sync-grid{display:grid;gap:8px;padding:10px 18px;flex:0 0 auto;grid-auto-rows:1fr;
@@ -292,6 +297,7 @@
   .sync-grid .pane:hover{border-color:#3d4657}
   .sync-grid .pane.keep{border-color:rgba(52,211,153,.26)}
   .sync-grid .pane.del{border-color:rgba(255,95,87,.24)}
+  .sync-grid .pane.pending{border-color:rgba(251,191,36,.28)}
   .sync-grid .pane .screen{flex:1;height:auto;width:100%;max-width:none;margin:0;
     background-size:contain;background-repeat:no-repeat;background-position:center;background-color:#07090d}
   .sync-grid .pane .cap{display:flex;align-items:center;gap:7px;padding:5px 9px;font-size:10.5px;
@@ -305,6 +311,7 @@
   .sync-grid .pane .cap .st{flex:0 0 auto;font-size:10px}
   .sync-grid .pane .cap .st.keep{color:#8ef0c4}
   .sync-grid .pane .cap .st.del{color:#ff9d97}
+  .sync-grid .pane .cap .st.pending{color:#ffd984}
 
   /* 可拖动的分隔条 */
   .splitter{flex:0 0 5px;position:relative;background:transparent;z-index:6;touch-action:none}
@@ -338,6 +345,7 @@
   .f-item .ltr{flex:0 0 20px;height:20px;border-radius:5px;background:rgba(52,211,153,.14);
     color:#8ef0c4;font-size:10.5px;font-weight:600;display:flex;align-items:center;justify-content:center}
   .f-item.del .ltr{background:rgba(255,95,87,.13);color:#ff9d97}
+  .f-item.pending .ltr{background:rgba(251,191,36,.14);color:#ffd984}
   .f-item .thumb{flex:0 0 64px;height:36px;border-radius:4px;background-color:#0a0c10;
     background-size:cover;background-position:center}
   .f-item .meta{flex:1;min-width:0}
@@ -453,6 +461,7 @@
         <button class="chip on" id="chkHideKept" title="已全部保留的分组不再显示">隐藏已保留</button>
         <span class="pill" id="listCount" style="margin:0">0 / 0</span>
       </div>
+      <div class="snap-bar" id="snapInfo" style="display:none"></div>
       <div class="list-body" id="groupList"></div>
     </section>
 
@@ -774,7 +783,7 @@ function applySort(){
   VIEW = filtered;
   if (cur < 0 || cur >= VIEW.length) cur = pickVisible(0);
 }
-const totalDel = () => GROUPS.reduce((s,g)=>s + (g.files ? g.files.filter(f=>!f.keep).length : 0), 0);
+const totalDel = () => GROUPS.reduce((s,g)=>s + (g.files ? g.files.filter(f=>!f.keep && !f.pending).length : (g.delete_count||0)), 0);
 
 /* ---------------- rail ---------------- */
 // 与设计稿一致的线性图标，避免 Unicode 字形在 WebView2 里显示成彩色 emoji 或方块
@@ -964,6 +973,7 @@ async function scanScope(){
 
   ITEMS = []; selected.clear();
   RUNNING.scanTool = currentTool;
+  setSnapInfo(0);
   setScanningUI(true);
   try {
     await TAURI.core.invoke("scan_start_scope", payload);
@@ -1119,6 +1129,41 @@ function openAbout(){
   document.getElementById("modalAbout").classList.add("on");
 }
 /* ---------------- 工具切换 ---------------- */
+function snapTimeLabel(ms){
+  try {
+    return new Date(ms).toLocaleString("zh-CN", {
+      month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit"
+    });
+  } catch (_) { return ""; }
+}
+
+function setSnapInfo(ms){
+  const el = document.getElementById("snapInfo");
+  if (!el) return;
+  if (!ms) { el.style.display = "none"; return; }
+  el.textContent = `上次扫描 ${snapTimeLabel(ms)}`;
+  el.style.display = "";
+  el.title = "结果来自本地快照；点「扫描」可重新检查";
+}
+
+async function restoreLastSnapshot(tool, silent){
+  if (!(TAURI && TAURI.core) || !SCOPE.includes.length) return false;
+  try {
+    const r = await TAURI.core.invoke("restore_snapshot", {
+      tool,
+      includes: SCOPE.includes,
+      excludes: SCOPE.excludes,
+      recursive: SCOPE.recursive
+    });
+    if (!r || !r.restored) return false;
+    setSnapInfo(r.saved_ms);
+    if (!silent) toast(`已恢复上次扫描结果 · ${r.groups} 组`);
+    return true;
+  } catch (_) {
+    return false;
+  }
+}
+
 async function switchTool(id, meta){
   if (!(TAURI && TAURI.core)) { await loadResult(); return; }
 
@@ -1128,6 +1173,10 @@ async function switchTool(id, meta){
   } catch (e) {
     console.error("has_result", e);
   }
+  if (!has && !taskBusy()) {
+    if (await restoreLastSnapshot(id, true)) has = true;
+  }
+  if (!has) setSnapInfo(0);
 
   if (has) {
     // 复用该工具上次的扫描结果，不重新扫
@@ -1515,29 +1564,47 @@ function coverDiv(u, seed, i){
 }
 
 let hideKeptGroups = (localStorage.getItem("hideKept") !== "0");
-const groupAllKept = (g)=> !!(g.files && g.files.length && g.files.every(f=>f.keep));
 
-// 会话级决策表：分组重建（标记删除/撤销）后仍能恢复「保留」状态
-const KEPT_GROUP_IDS = new Set();
-const KEEP_BY_PATH = new Map();
+// 决策由后端持久化：这里只维护每组的派生状态
+const groupAllKept = (g)=> !!(g.files && g.files.length && g.files.every(f=>f.keep && !f.pending));
 
-function markGroupKept(g, kept){
-  if (!g) return;
-  if (kept) KEPT_GROUP_IDS.add(g.id);
-  else KEPT_GROUP_IDS.delete(g.id);
-  (g.files || []).forEach(f=>{
-    if (f && f.path) KEEP_BY_PATH.set(f.path, kept);
-  });
+function syncGroupState(g){
+  if (!g || !g.files) return;
+  g.kept = groupAllKept(g);
+  g.fresh = g.files.filter(f=>f.pending).length;
+  g.delete_count = g.files.filter(f=>!f.keep && !f.pending).length;
 }
 
 function isGroupHidden(g){
   if (!hideKeptGroups) return false;
-  return KEPT_GROUP_IDS.has(g.id) || groupAllKept(g);
+  return g.files ? groupAllKept(g) : !!g.kept;
 }
 
-function resetKeepState(){
-  KEPT_GROUP_IDS.clear();
-  KEEP_BY_PATH.clear();
+function persistDecision(f){
+  if (!f || !f.path || !(TAURI && TAURI.core)) return;
+  TAURI.core.invoke("set_decision", { path: f.path, keep: !!f.keep }).catch(()=>{});
+}
+
+function persistDecisions(paths, keep){
+  if (!paths.length || !(TAURI && TAURI.core)) return;
+  TAURI.core.invoke("set_decisions", { paths, keep: !!keep }).catch(()=>{});
+}
+
+function toggleFileKeep(fi){
+  const g = VIEW[cur];
+  if (!g || !g.files || !g.files[fi]) return;
+  const f = g.files[fi];
+  if (f.pending) {
+    f.pending = false;
+    f.keep = true;       // 待确认文件先点一下默认按“保留”处理，避免误删
+  } else {
+    f.keep = !f.keep;
+  }
+  persistDecision(f);
+  syncGroupState(g);
+  renderDetail();
+  syncFooter();
+  renderGroups();
 }
 
 /// 返回从 from 起（含）第一个可见分组的索引，找不到则从头再找，都没有返回 -1
@@ -1610,10 +1677,11 @@ function renderGroups(){
     const title = (g.files && g.files.length)
       ? g.files[0].n
       : ((g.names && g.names.length) ? g.names[0] : `相似组 ${g.id+1}`);
+    const fresh = g.files ? g.files.filter(f=>f.pending).length : (g.fresh || 0);
     return `<div class="g-item ${idx===cur?"on":""}" data-i="${idx}">
       <div class="g-thumbs">${thumbs}</div>
       <div class="g-main">
-        <div class="g-title">组 #${g.id+1} · ${title}</div>
+        <div class="g-title">组 #${g.id+1} · ${title}${fresh ? `<span class="g-new">待确认 ${fresh}</span>` : ""}</div>
         <div class="g-sub">${count} 个文件 · ${size} MB</div>
       </div>
       <div class="sim ${simClass(g.sim)}">${g.sim}%</div>
@@ -1652,7 +1720,8 @@ async function ensureDetail(i){
     sec: f.duration,
     mb: (f.size/1048576).toFixed(1),
     bytes: f.size,
-    keep: KEEP_BY_PATH.has(f.path) ? KEEP_BY_PATH.get(f.path) : f.keep,
+    keep: !!f.keep,
+    pending: !!f.pending,
     frames: pickFrames(f.frames || [], 8)
   }));
   g.evidence = d.evidence;
@@ -1721,23 +1790,21 @@ function renderDetail(){
     grid.style.display = "none";
     grid.innerHTML = "";
     files.innerHTML = `<div class="img-grid">${g.files.map((f,i)=>`
-      <div class="img-card ${f.keep?"":"del"}" data-f="${i}">
+      <div class="img-card ${f.pending?"pending":f.keep?"":"del"}" data-f="${i}">
         <button class="zoombtn" data-zoom="${i}" title="放大查看">⤢</button>
         <div class="img-thumb" style="background-image:url('${(f.frames[0]||{}).url||""}')"></div>
         <div class="img-meta">
           <div class="i-name" title="${esc(f.n)}" style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${esc(f.n)}</div>
           <div class="i-sub">${esc(f.res)} · ${fmtSize(f.bytes || parseFloat(f.mb)*1048576)}</div>
         </div>
-        <span class="badge ${f.keep?"keep":"del"}">${f.keep?"保留":"将删除"}</span>
+        <span class="badge ${f.pending?"pending":f.keep?"keep":"del"}">${f.pending?"待确认":f.keep?"保留":"将删除"}</span>
       </div>`).join("")}</div>`;
 
     files.querySelectorAll(".img-card").forEach(card=>{
       const fi = +card.dataset.f;
       card.onclick = (e)=>{
         if (e.target.closest(".zoombtn")) return;
-        g.files[fi].keep = !g.files[fi].keep;
-        markGroupKept(g, g.files.every(f=>f.keep));
-        renderDetail(); syncFooter(); renderGroups();
+        toggleFileKeep(fi);
       };
       card.querySelector(".img-thumb").ondblclick = (e)=>{
         e.stopPropagation();
@@ -1757,7 +1824,7 @@ function renderDetail(){
   renderSyncGrid(g);
 
   files.innerHTML = g.files.map((f,fi)=>`
-    <div class="f-item ${f.keep?"":"del"}" data-f="${fi}" title="点击切换 保留 / 将删除">
+    <div class="f-item ${f.pending?"pending":f.keep?"":"del"}" data-f="${fi}" title="${f.pending?"点击确认保留":f.keep?"点击标记为将删除":"点击改为保留"}">
       <span class="ltr">${CMP_LETTERS[fi] || fi+1}</span>
       <div class="thumb" style="${f.frames && f.frames[0] && f.frames[0].url
         ? `background-image:url('${f.frames[0].url}')`
@@ -1766,7 +1833,7 @@ function renderDetail(){
         <div class="n" title="${esc(f.n)}">${esc(f.n)}</div>
         <div class="s" title="${esc(f.path || "")}">${esc(f.res)} · ${f.br} Mbps · ${f.sec.toFixed(1)}s · ${f.mb} MB${f.path ? " · " + esc(dirLabel(f.path)) : ""}</div>
       </div>
-      <span class="badge ${f.keep?"keep":"del"}">${f.keep?"保留":"将删除"}</span>
+      <span class="badge ${f.pending?"pending":f.keep?"keep":"del"}">${f.pending?"待确认":f.keep?"保留":"将删除"}</span>
     </div>`).join("");
 
   files.querySelectorAll(".f-item").forEach(row=>{
@@ -1785,26 +1852,18 @@ function renderSyncGrid(g){
   const grid = document.getElementById("syncGrid");
   grid.style.gridTemplateColumns = `repeat(${syncCols(g.files.length)}, 1fr)`;
   grid.innerHTML = g.files.map((f,i)=>`
-    <div class="pane ${f.keep?"keep":"del"}" data-f="${i}"
+    <div class="pane ${f.pending?"pending":f.keep?"keep":"del"}" data-f="${i}"
       title="${esc(f.n)} · ${esc(f.res)} · ${f.br} Mbps · ${f.mb} MB">
       <div class="screen" id="sp${i}"></div>
       <div class="cap">
         <span class="ltr">${CMP_LETTERS[i] || i+1}</span>
         <span class="nm">${esc(f.n)}</span>
-        <span class="st ${f.keep?"keep":"del"}">${f.keep?"保留":"将删除"}</span>
+        <span class="st ${f.pending?"pending":f.keep?"keep":"del"}">${f.pending?"待确认":f.keep?"保留":"将删除"}</span>
       </div>
     </div>`).join("");
   grid.querySelectorAll(".pane").forEach(p=>{
     p.onclick = ()=>toggleFileKeep(+p.dataset.f);
   });
-}
-
-function toggleFileKeep(fi){
-  const g = VIEW[cur];
-  if (!g || !g.files || !g.files[fi]) return;
-  g.files[fi].keep = !g.files[fi].keep;
-  markGroupKept(g, g.files.every(f=>f.keep));
-  renderDetail(); syncFooter(); renderGroups();
 }
 
 function renderAnalysis(){
@@ -1829,14 +1888,18 @@ function renderAnalysis(){
   const hit = Math.round(bars * (totalF ? matched/totalF : 0));
   document.getElementById("anBars").innerHTML =
     Array.from({length:bars},(_,i)=>`<i class="${i<hit?"m":"x"}"></i>`).join("");
-  const freeBytes = g.files.filter(f=>!f.keep)
+  const freeBytes = g.files.filter(f=>!f.keep && !f.pending)
     .reduce((s,f)=>s + (f.bytes || parseFloat(f.mb) * 1048576), 0);
   document.getElementById("anFree").innerHTML = fmtSize(freeBytes);
-  const keepFile = g.files.find(f=>f.keep) || g.files[0];
-  const delCount = g.files.filter(f=>!f.keep).length;
+  const keepFile = g.files.find(f=>f.keep && !f.pending) || g.files[0];
+  const delCount = g.files.filter(f=>!f.keep && !f.pending).length;
+  const pendingCount = g.files.filter(f=>f.pending).length;
   document.getElementById("anNote").innerHTML = delCount
-    ? `建议保留 <b>${keepFile.n}</b>（${keepFile.res} / ${keepFile.br} Mbps），其余 <b>${delCount}</b> 个可安全删除。`
-    : `本组全部保留，未产生可释放空间。`;
+    ? `建议保留 <b>${keepFile.n}</b>（${keepFile.res} / ${keepFile.br} Mbps），其余 <b>${delCount}</b> 个可安全删除。` +
+      (pendingCount ? ` 另有 <b>${pendingCount}</b> 个新文件待确认。` : "")
+    : (pendingCount
+      ? `有 <b>${pendingCount}</b> 个新文件待确认，确认后再执行删除。`
+      : `本组全部保留，未产生可释放空间。`);
 }
 
 function fmt(t){ const m=Math.floor(t/60), s=(t%60); return `${String(m).padStart(2,"0")}:${s.toFixed(1).padStart(4,"0")}`; }
@@ -1903,7 +1966,7 @@ async function doPaintSync(){
 function syncFooter(){
   const g = VIEW[cur];
   document.getElementById("markCount").textContent =
-    g && g.files ? g.files.filter(f=>!f.keep).length : 0;
+    g && g.files ? g.files.filter(f=>!f.keep && !f.pending).length : 0;
   document.getElementById("footDel").textContent = totalDel();
 }
 
@@ -1924,16 +1987,21 @@ document.getElementById("btnBest").onclick = async ()=>{
       const s = w*h*parseFloat(f.br)*f.sec;
       if(s>score){ score=s; best=i; }
     });
-    g.files.forEach((f,i)=>{ f.keep = (i===best); });
-    markGroupKept(g, false);
+    g.files.forEach((f,i)=>{
+      f.keep = (i===best);
+      f.pending = false;
+      persistDecision(f);
+    });
+    syncGroupState(g);
     renderDetail(); renderGroups(); toast("已按「分辨率 × 码率 × 时长」选中保留项");
   });
 };
 
 document.getElementById("btnKeepAll").onclick = async ()=>{
   await withDetail(async g=>{
-    g.files.forEach(f=>f.keep = true);
-    markGroupKept(g, true);
+    g.files.forEach(f=>{ f.keep = true; f.pending = false; });
+    persistDecisions(g.files.map(f=>f.path).filter(Boolean), true);
+    syncGroupState(g);
     hideKeptGroups = true;   // 保留即视为处理完毕，强制隐藏该组
     syncKeptChip();
     renderDetail();
@@ -2018,8 +2086,6 @@ function confirmDanger(opts){
 
 // 删除后刷新结果并跳到同一位置的下一个可见组
 async function afterGroupRemoval(g, removed, at){
-  KEPT_GROUP_IDS.delete(g.id);
-  removed.forEach(f=>{ if (f.path) KEEP_BY_PATH.delete(f.path); });
   await loadResult();
   if (VIEW.length) {
     const idx = pickVisible(at);
@@ -2046,8 +2112,8 @@ document.getElementById("btnMark").onclick = async ()=>{
     return;
   }
   await withDetail(async g=>{
-    const dels = g.files.filter(f=>!f.keep && f.path);
-    if(!dels.length) return toast("本组没有待删除文件");
+    const dels = g.files.filter(f=>!f.keep && !f.pending && f.path);
+    if(!dels.length) return toast("本组没有已确认待删除的文件");
     if (!(TAURI && TAURI.core)) return toast("浏览器预览模式不支持删除");
     const at = cur;
     const r = await TAURI.core.invoke("trash_files", { paths: dels.map(f=>f.path) });
@@ -2060,8 +2126,8 @@ document.getElementById("btnMark").onclick = async ()=>{
 
 document.getElementById("btnQuick").onclick = async ()=>{
   await withDetail(async g=>{
-    const dels = g.files.filter(f=>!f.keep);
-    if(!dels.length) return toast("本组没有待删除文件");
+    const dels = g.files.filter(f=>!f.keep && !f.pending);
+    if(!dels.length) return toast("本组没有已确认待删除的文件");
     const bytes = dels.reduce((s,f)=>s + (f.bytes || parseFloat(f.mb)*1048576), 0);
     const ok = await confirmDanger({
       count: dels.length,
@@ -2498,7 +2564,8 @@ async function loadGroups(){
   if (!Array.isArray(gs)) return false;
   GROUPS = gs.map(g=>({
     id: g.id, sim: g.sim, covers: g.covers, names: g.names || [],
-    file_count: g.file_count, total_bytes: g.total_bytes
+    file_count: g.file_count, total_bytes: g.total_bytes,
+    kept: !!g.kept, fresh: g.fresh || 0, delete_count: g.delete_count || 0
   }));
   applySort();
   renderGroups();
@@ -2581,7 +2648,7 @@ async function boot(){
           RUNNING.scanTool = null;
 
           if (sameTool) {
-            resetKeepState();
+            setSnapInfo(Date.now());
             await loadResult();
             toast(`扫描完成：${s.groups} 组，${s.matched_files} 个相似文件` +
               (s.failed ? `，${s.failed} 个文件失败（详见日志）` : ""));
@@ -2680,6 +2747,7 @@ async function boot(){
         scanScope();
       };
 
+      await restoreLastSnapshot(currentTool, false);
       await loadResult();
       refreshTrashCount();
 
@@ -2735,7 +2803,7 @@ async function boot(){
               setTimeout(()=>{
                 const chip = document.getElementById("chkHideKept");
                 const rows = document.querySelectorAll(".g-item").length;
-                toast(`diag rows=${rows} view=${VIEW.length} chip="${chip.textContent}" hidden0=${isGroupHidden(GROUPS[0])} keptIds=${[...KEPT_GROUP_IDS].length}`);
+                toast(`diag rows=${rows} view=${VIEW.length} chip="${chip.textContent}" hidden0=${isGroupHidden(GROUPS[0])} keptGroups=${GROUPS.filter(g=>g.kept).length}`);
               }, 700);
             }, 900);
           }, 1500);

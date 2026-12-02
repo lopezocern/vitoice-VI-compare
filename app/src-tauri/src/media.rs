@@ -10,7 +10,7 @@ pub fn cmd(program: &str) -> std::process::Command {
     }
     c
 }
-#[derive(Clone)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub struct Probe {
     pub width: u32,
     pub height: u32,
